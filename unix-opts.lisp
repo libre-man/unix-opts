@@ -255,8 +255,21 @@ the program as first elements of the list. Portable across implementations."
   (if (and (> (length arg) 1)
            (char=  #\- (char arg 0))
            (char/= #\- (char arg 1)))
-      (mapcar (lambda (c) (format nil "-~c" c))
-              (cdr (coerce arg 'list)))
+      (let ((eq-pos (position #\= arg)))
+        (cond
+          ;; No =, split all chars normally
+          ((null eq-pos)
+           (mapcar (lambda (c) (format nil "-~c" c))
+                   (cdr (coerce arg 'list))))
+          ;; = at position 2 (like "-i=val"), return as-is
+          ((= eq-pos 2)
+           (list arg))
+          ;; = further in (like "-abi=val"), split up to char before =
+          (t
+           (append
+            (mapcar (lambda (c) (format nil "-~c" c))
+                    (coerce (subseq arg 1 (1- eq-pos)) 'list))
+            (list (format nil "-~a" (subseq arg (1- eq-pos))))))))
       (list arg)))
 
 (defun split-on-= (arg)
@@ -363,10 +376,9 @@ are missing. Available restarts: `use-value' (supplied list of values will
 be used), `skip-option' (ignore all these options, effectively binding them
 to `nil')"
   (do ((tokens (mapcan #'split-short-opts
-                       (mapcan #'split-on-=
-                               (if options-supplied-p
-                                   options
-                                   (cdr (argv)))))
+                       (if options-supplied-p
+                           options
+                           (cdr (argv))))
                (cdr tokens))
        (required (map-options-to-hash-table defined-options #'required))
        (default-values (map-options-to-hash-table defined-options #'default))
@@ -439,28 +451,49 @@ to `nil')"
                                         :option value)
                                (skip-option ()))))
                        (skip-option ()))))))
+
       (let ((item (car tokens)))
-        (cond ((and poption-name (argp item))
-               (process-arg item))
-              (poption-name
-               (restart-case
-                   (error 'missing-arg
-                          :option poption-raw)
-                 (use-value (value)
-                   (push-option poption-name value)
-                   (when item
-                     (process-option item)))
-                 (skip-option ()
-                   (setf poption-name nil)
-                   (when item
-                     (process-option item)))))
-              ((string= item "--")
-               (dolist (tok (cdr tokens))
-                 (push tok free-args))
-               (setf tokens nil))
-              ((optionp item)
-               (process-option item))
-              (t (push item free-args)))))))
+        (let ((eq-pos (and (stringp item)
+                           (position #\= item :test #'char= :start 1))))
+          (if (and eq-pos (> eq-pos 0))
+              ;; case 1: handle "key=value" forms directly.
+              (let* ((key (subseq item 0 eq-pos))
+                     (val (subseq item (1+ eq-pos)))
+                     (option (find-option key defined-options)))
+                (if (and option (arg-parser option))
+                    ;; It's a valid option that expects an argument. Process the value.
+                    (progn
+                      (remhash (name option) required)
+                      (remhash (name option) default-values)
+                      (setf poption-name   (name option)
+                            poption-parser (arg-parser option)
+                            poption-raw    key)
+                      (process-arg val))
+                    ;; Not a valid key=value pair, treat as unknown or free.
+                    (if (optionp item)
+                        (process-option item)
+                        (push item free-args))))
+              ;; case 2: No '=' found, use original logic.
+              (cond
+                ((and poption-name (argp item))
+                 (process-arg item))
+                (poption-name
+                 (restart-case
+                     (error 'missing-arg :option poption-raw)
+                   (use-value (value)
+                     (push-option poption-name value)
+                     (when item (process-option item)))
+                   (skip-option ()
+                     (setf poption-name nil)
+                     (when item (process-option item)))))
+                ((string= item "--")
+                 (dolist (tok (cdr tokens)) (push tok free-args))
+                 (setf tokens nil))
+                ((optionp item)
+                 (process-option item))
+                (t
+                 (push item free-args)))))))))
+
 
 (defun add-text-padding (str &key padding newline)
   "Add padding to text STR. Every line except for the first one, will be
@@ -487,7 +520,7 @@ text is wider than ARGUMENT-BLOCK-WIDTH."
            (concatenate 'string
                         string
                         (make-string (- max-size
-                                         (length string))
+                                        (length string))
                                      :initial-element #\Space))))
     (let* ((option-strings (mapcar
                             (lambda (opt)
